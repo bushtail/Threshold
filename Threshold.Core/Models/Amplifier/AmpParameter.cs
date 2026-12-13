@@ -1,0 +1,205 @@
+﻿using System.Globalization;
+using System.Text.Json;
+using Threshold.Core.Abstractions;
+using Threshold.Core.Events;
+using Threshold.Core.Extensions;
+using Threshold.Core.Protocol;
+using Threshold.Core.Utilities;
+namespace Threshold.Core.Models.Amplifier;
+
+public sealed class AmpParameter
+{
+    private bool _waitingForSecondByte;
+
+    public string ParameterName { get; }
+    public string ParameterDisplayName { get; }
+    public EParameterType Type { get; }
+    public int ParameterIndex { get; }
+    public int DisplayIndex { get; }
+    public string MidiCode { get; }
+
+    public int OriginalValue { get; set; }
+    public int Value { get; private set; }
+
+    public int MinValue { get; }
+    public int MaxValue { get; }
+    public float MinDisplayedValue { get; }
+    public float MaxDisplayedValue { get; }
+    public float? StepDisplayedValue { get; }
+    public int DecimalPlaces { get; }
+    public string Unit { get; }
+    public IReadOnlyList<string> StepCodes { get; }
+
+    public event Action<AmpParameter, int>? ValueChanged;
+
+    public AmpParameter(JsonElement json)
+    {
+        ParameterName = json.OptStringNullable("name", "unknown") ?? "unknown";
+
+        ParameterDisplayName = json.OptStringNullable("displayName", ParameterName) ?? ParameterName;
+
+        ParameterIndex = json.OptIntNullable("index", 0) ?? 0;
+        DisplayIndex = json.OptIntNullable("displayIndex", 0) ?? 0;
+
+        var controlType = json.OptStringNullable("controlType", "UNKNOWN") ?? "UNKNOWN";
+
+        Type = Enum.TryParse<EParameterType>(controlType, ignoreCase: false, out var parsedType) ? parsedType : EParameterType.UNKNOWN;
+
+        MidiCode = json.OptStringNullable("midiCode", "unknown") ?? "unknown";
+
+        MinValue = json.OptIntNullable("minValue", 0) ?? 0;
+        var maxValue = json.OptIntNullable("maxValue", 0) ?? 0;
+
+        var minDisplayedValue = GetFloat(json, "minValueDisplayed");
+        var maxDisplayedValue = GetFloat(json, "maxValueDisplayed");
+
+        float? stepDisplayedValue = null;
+        var decimalPlaces = 0;
+
+        var stepText = json.OptStringNullable("stepOfValueDisplayed");
+        if (stepText is not null)
+        {
+            if (float.TryParse(stepText, NumberStyles.Float, CultureInfo.InvariantCulture, out var step))
+            {
+                stepDisplayedValue = Math.Clamp(step, minDisplayedValue, maxDisplayedValue);
+            }
+
+            var decimalPoint = stepText.IndexOf('.');
+
+            if (decimalPoint >= 0)
+            {
+                decimalPlaces = stepText.Length - decimalPoint - 1;
+            }
+        }
+
+        var stepCodesText = json.OptStringNullable("stepCodes");
+        IReadOnlyList<string> stepCodes = [];
+
+        var value = maxValue / 2;
+
+        if (stepCodesText is not null)
+        {
+            stepCodes = stepCodesText.Split(',');
+            maxValue = stepCodes.Count - 1;
+            minDisplayedValue = 1;
+            maxDisplayedValue = stepCodes.Count;
+            value = 0;
+        }
+
+        MaxValue = maxValue;
+        MinDisplayedValue = minDisplayedValue;
+        MaxDisplayedValue = maxDisplayedValue;
+        StepDisplayedValue = stepDisplayedValue;
+        DecimalPlaces = decimalPlaces;
+        StepCodes = stepCodes;
+        Value = value;
+        OriginalValue = value;
+        Unit = json.OptStringNullable("unit", "") ?? "";
+    }
+
+    public void SetValue(int newValue, EValueSource source, IAmpManager ampManager, IEventBus eventBus, bool isOriginalValue = false)
+    {
+        switch (source)
+        {
+            case EValueSource.App:
+            {
+                Value = Math.Clamp(newValue, MinValue, MaxValue);
+
+                if (isOriginalValue)
+                {
+                    OriginalValue = Value;
+                }
+
+                SendMidiValue(ampManager);
+                break;
+            }
+
+            case EValueSource.Bluetooth:
+            {
+                if (MidiCode.Contains('|'))
+                {
+                    if (!_waitingForSecondByte)
+                    {
+                        Value = newValue << 7;
+                        _waitingForSecondByte = true;
+                    }
+                    else
+                    {
+                        Value += newValue;
+                        _waitingForSecondByte = false;
+                    }
+                }
+                else
+                {
+                    Value = Math.Clamp(newValue, MinValue, MaxValue);
+                }
+
+                if (isOriginalValue)
+                {
+                    OriginalValue = Value;
+                }
+
+                ValueChanged?.Invoke(this, Value);
+                break;
+            }
+
+            case EValueSource.Ignore:
+            {
+                if (isOriginalValue)
+                {
+                    OriginalValue = Value;
+                }
+
+                Value = Math.Clamp(newValue, MinValue, MaxValue);
+                break;
+            }
+        }
+
+        if (source != EValueSource.Ignore)
+        {
+            eventBus.SendEvent(GatewayEvents.ControlChanged, this, this);
+        }
+    }
+
+    private void SendMidiValue(IAmpManager ampManager)
+    {
+        var codes = MidiCode.Split('|');
+
+        switch (codes.Length)
+        {
+            case 1:
+            {
+                var messageId = MIDI.Command.ControlChange + codes[0];
+
+                ampManager.SendMessage(messageId, messageId + Value.HexPair());
+                break;
+            }
+            case 2:
+            {
+                var first = MIDI.Command.ControlChange + codes[0];
+                var second = MIDI.Command.ControlChange + codes[1];
+
+                var msb = (Value >> 7) & 0x7F;
+                var lsb = Value & 0x7F;
+
+                ampManager.SendMessage(first + "|" + codes[1], first + msb.HexPair() + "|" + second + lsb.HexPair());
+                break;
+            }
+        }
+    }
+
+    private static float GetFloat(JsonElement json, string name)
+    {
+        if (!json.TryGetProperty(name, out var value))
+        {
+            return 0;
+        }
+
+        if (value.ValueKind == JsonValueKind.Number && value.TryGetSingle(out var number) || value.ValueKind == JsonValueKind.String && float.TryParse(value.GetString(), NumberStyles.Float, CultureInfo.InvariantCulture, out number))
+        {
+            return number;
+        }
+
+        return 0;
+    }
+}

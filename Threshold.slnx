@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="Threshold.Core/Threshold.Core.csproj" />
+  <Project Path="Threshold.TUI/Threshold.TUI.csproj" />
+</Solution>
