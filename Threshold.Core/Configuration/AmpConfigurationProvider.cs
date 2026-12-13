@@ -15,13 +15,14 @@ public sealed class AmpConfigurationProvider : IAmpConfigurationProvider
         _overrideDirectory = overrideDirectory is null ? null : Path.GetFullPath(overrideDirectory);
     }
 
-    public async Task<IReadOnlyList<SupportedAmp>> GetSupportedAmpsAsync(
-        CancellationToken cancellationToken = default)
+    public Task<IReadOnlyList<SupportedAmp>> GetSupportedAmpsAsync(CancellationToken cancellationToken = default)
     {
-        var path = ResolveFile("supported_amps.json");
-        using var document = await ReadJsonAsync(path, cancellationToken);
+        if (cancellationToken.IsCancellationRequested)
+        {
+            return Task.FromCanceled<IReadOnlyList<SupportedAmp>>(cancellationToken);
+        }
 
-        return [.. document.RootElement.GetProperty("amp").EnumerateArray().Select(SupportedAmp.FromJson)];
+        return Task.FromResult(SupportedAmps.All);
     }
 
     public async Task<IReadOnlyList<AmpConfigModel>> GetAmpModelsAsync(CancellationToken cancellationToken = default)
