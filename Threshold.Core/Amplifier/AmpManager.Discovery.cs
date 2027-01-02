@@ -38,6 +38,12 @@ public sealed partial class AmpManager
             candidates.Add(supported);
         }
 
+        if (configsByUUID.Count == 0)
+        {
+            // An empty result here usually means the assets directory is missing or incomplete, not that no amp is nearby.
+            throw new InvalidOperationException("No amp configuration files were found for the supported amps. Check the assets directory.");
+        }
+
         var discovered = new Dictionary<string, DiscoveredAmp>(StringComparer.Ordinal);
 
         foreach (var (serviceUUID, candidates) in configsByUUID)
