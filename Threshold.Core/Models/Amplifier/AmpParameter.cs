@@ -10,6 +10,7 @@ namespace Threshold.Core.Models.Amplifier;
 public sealed class AmpParameter
 {
     private bool _waitingForSecondByte;
+    private int _pendingMsb;
 
     public string ParameterName { get; }
     public string ParameterDisplayName { get; }
@@ -97,12 +98,17 @@ public sealed class AmpParameter
         Unit = json.OptStringNullable("unit", "") ?? "";
     }
 
-    public void SetValue(int newValue, EValueSource source, IAmpManager ampManager, IEventBus eventBus, bool isOriginalValue = false)
+    /// <param name="controller">
+    /// Controller number of the incoming Bluetooth byte. Used to pair MSB/LSB for two-byte parameters.
+    /// When null, bytes alternate MSB then LSB.
+    /// </param>
+    public void SetValue(int newValue, EValueSource source, IAmpManager ampManager, IEventBus eventBus, bool isOriginalValue = false, byte? controller = null)
     {
         switch (source)
         {
             case EValueSource.App:
             {
+                _waitingForSecondByte = false;
                 Value = Math.Clamp(newValue, MinValue, MaxValue);
 
                 if (isOriginalValue)
@@ -118,15 +124,9 @@ public sealed class AmpParameter
             {
                 if (MidiCode.Contains('|'))
                 {
-                    if (!_waitingForSecondByte)
+                    if (!TryAssembleTwoByteValue(newValue, controller))
                     {
-                        Value = newValue << 7;
-                        _waitingForSecondByte = true;
-                    }
-                    else
-                    {
-                        Value += newValue;
-                        _waitingForSecondByte = false;
+                        return;
                     }
                 }
                 else
@@ -145,6 +145,8 @@ public sealed class AmpParameter
 
             case EValueSource.Ignore:
             {
+                _waitingForSecondByte = false;
+
                 if (isOriginalValue)
                 {
                     OriginalValue = Value;
@@ -159,6 +161,65 @@ public sealed class AmpParameter
         {
             eventBus.SendEvent(GatewayEvents.ControlChanged, this, this);
         }
+    }
+
+    // Returns true when a complete value was assembled and written to Value.
+    private bool TryAssembleTwoByteValue(int newValue, byte? controller)
+    {
+        var data = Math.Clamp(newValue, 0, 0x7F);
+
+        bool isMsb;
+
+        if (controller is not null && TryGetControllers(out var msbController, out var lsbController))
+        {
+            if (controller == msbController)
+            {
+                isMsb = true;
+            }
+            else if (controller == lsbController)
+            {
+                isMsb = false;
+            }
+            else
+            {
+                // Unrelated controller: leave any pending MSB untouched.
+                return false;
+            }
+        }
+        else
+        {
+            isMsb = !_waitingForSecondByte;
+        }
+
+        if (isMsb)
+        {
+            // A new MSB restarts the pair; nothing is published until the LSB arrives.
+            _pendingMsb = data;
+            _waitingForSecondByte = true;
+            return false;
+        }
+
+        if (!_waitingForSecondByte)
+        {
+            // Orphan LSB with no matching MSB: drop it.
+            return false;
+        }
+
+        _waitingForSecondByte = false;
+        Value = Math.Clamp((_pendingMsb << 7) | data, MinValue, MaxValue);
+        return true;
+    }
+
+    private bool TryGetControllers(out byte msbController, out byte lsbController)
+    {
+        msbController = 0;
+        lsbController = 0;
+
+        var codes = MidiCode.Split('|');
+
+        return codes.Length == 2
+            && byte.TryParse(codes[0], NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out msbController)
+            && byte.TryParse(codes[1], NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out lsbController);
     }
 
     private void SendMidiValue(IAmpManager ampManager)
