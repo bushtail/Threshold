@@ -102,15 +102,14 @@ public sealed class Preset
 
             var data = entry.OptStringNullable("controlData");
 
-            if (!string.IsNullOrEmpty(ampType))
+            if (string.IsNullOrEmpty(ampType) || string.IsNullOrEmpty(data))
             {
-                preset.AmpType = ampType;
+                continue;
             }
 
-            if (!string.IsNullOrEmpty(data))
-            {
-                preset.ControlData = data;
-            }
+            preset.AmpType = ampType;
+            preset.ControlData = data;
+            break;
         }
 
         return preset;

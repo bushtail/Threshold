@@ -71,9 +71,10 @@ public sealed class PresetControlDataCodec
             foreach (var parameter in device.Parameters.OrderBy(parameter => parameter.ParameterIndex))
             {
                 var field = GetParameterField(parameter.MidiCode);
-                var value = ToDisplayedValue(field.Read(preset), parameter);
+                var midiValue = field.Read(preset);
+                var value = ToDisplayedValue(midiValue, parameter);
 
-                fields.Add(FormatDisplayedValue(value, parameter.DecimalPlaces));
+                fields.Add(FormatDisplayedValue(value, midiValue, parameter));
             }
 
             sections.Add((device.DeviceIndex, string.Join(",", fields)));
@@ -192,14 +193,19 @@ public sealed class PresetControlDataCodec
         return parameter.MinValue + (int)offset;
     }
 
-    private static string FormatDisplayedValue(double value, int decimalPlaces)
+    private static string FormatDisplayedValue(double value, int midiValue, AmpParameter parameter)
     {
-        if (decimalPlaces <= 0)
+        var text = parameter.DecimalPlaces <= 0
+            ? Math.Round(value, MidpointRounding.ToEven).ToString(CultureInfo.InvariantCulture)
+            : value.ToString($"F{parameter.DecimalPlaces}", CultureInfo.InvariantCulture);
+
+        // Keep the configured format when the decoder maps it back to the same MIDI value; otherwise write full precision.
+        if (ToMIDIValue(double.Parse(text, NumberStyles.Float, CultureInfo.InvariantCulture), parameter) == midiValue)
         {
-            return Math.Truncate(value).ToString(CultureInfo.InvariantCulture);
+            return text;
         }
 
-        return value.ToString($"F{decimalPlaces}", CultureInfo.InvariantCulture);
+        return value.ToString("R", CultureInfo.InvariantCulture);
     }
 
     private static EffectField GetEffectField(string type)
