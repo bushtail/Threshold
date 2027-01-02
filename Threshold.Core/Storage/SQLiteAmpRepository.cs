@@ -254,7 +254,14 @@ public sealed class SQLiteAmpRepository : IAmpRepository
 
         while (await reader.ReadAsync(cancellationToken))
         {
-            rows.Add(map(reader));
+            try
+            {
+                rows.Add(map(reader));
+            }
+            catch (Exception exception) when (exception is JsonException or InvalidDataException)
+            {
+                // A single unreadable payload is skipped so the rest of the list still loads.
+            }
         }
 
         return rows;
