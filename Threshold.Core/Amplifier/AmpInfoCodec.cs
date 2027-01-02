@@ -78,8 +78,9 @@ public static class AmpInfoCodec
         var versionText = Encoding.Latin1.GetString(reply.Slice(10, 10));
         var parts = versionText.Replace("v", "", StringComparison.OrdinalIgnoreCase).Trim('\0', ' ').Split('.');
 
-        if (!int.TryParse(parts[0], NumberStyles.None, CultureInfo.InvariantCulture, out var major) ||
-            !int.TryParse(parts[^1], NumberStyles.None, CultureInfo.InvariantCulture, out var minor))
+        if (parts.Length != 2 ||
+            !int.TryParse(parts[0], NumberStyles.None, CultureInfo.InvariantCulture, out var major) ||
+            !int.TryParse(parts[1], NumberStyles.None, CultureInfo.InvariantCulture, out var minor))
         {
             throw new FormatException("The Bluetooth version is invalid.");
         }

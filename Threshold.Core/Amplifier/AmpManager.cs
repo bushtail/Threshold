@@ -130,11 +130,17 @@ public sealed partial class AmpManager : IAsyncDisposable
 
         SetState(EAmpConnectionState.Disconnecting);
 
-        await _BTManager.DisconnectAsync();
+        try
+        {
+            await _BTManager.DisconnectAsync();
+        }
+        finally
+        {
+            // Clear the state even when the transport fails, so the next connect or dispose is not blocked.
+            ConnectedAmpType = null;
 
-        ConnectedAmpType = null;
-
-        SetState(EAmpConnectionState.Disconnected);
+            SetState(EAmpConnectionState.Disconnected);
+        }
     }
 
     private void OnDataReceived(BTReceivedData data)
@@ -168,13 +174,19 @@ public sealed partial class AmpManager : IAsyncDisposable
             return;
         }
 
-        await DisconnectAsync();
-
+        // Set before the first await so a second DisposeAsync returns instead of running the teardown again.
         _disposed = true;
 
-        _BTManager.DataReceived -= OnDataReceived;
-        _BTManager.Disconnected -= OnDisconnected;
+        try
+        {
+            await DisconnectAsync();
+        }
+        finally
+        {
+            _BTManager.DataReceived -= OnDataReceived;
+            _BTManager.Disconnected -= OnDisconnected;
 
-        await _BTManager.DisposeAsync();
+            await _BTManager.DisposeAsync();
+        }
     }
 }
