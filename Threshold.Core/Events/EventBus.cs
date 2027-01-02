@@ -3,7 +3,11 @@ namespace Threshold.Core.Events;
 
 public class EventBus : IEventBus
 {
-    private sealed record Subscription(WeakReference<object> Listener, Action<object?, object?> Callback);
+    private sealed record Subscription(WeakReference<object> Listener, Action<object?, object?> Callback)
+    {
+        // Cleared under _gate when the subscription is removed, so a dispatch that already took a snapshot skips it.
+        public volatile bool Active = true;
+    }
 
     private readonly Lock _gate = new();
 
@@ -79,7 +83,17 @@ public class EventBus : IEventBus
             return;
         }
 
-        subscriptions.RemoveAll(s => !s.Listener.TryGetTarget(out var target) || ReferenceEquals(target, listener));
+        subscriptions.RemoveAll(s =>
+        {
+            var remove = !s.Listener.TryGetTarget(out var target) || ReferenceEquals(target, listener);
+
+            if (remove)
+            {
+                s.Active = false;
+            }
+
+            return remove;
+        });
 
         if (subscriptions.Count == 0)
         {
@@ -111,12 +125,30 @@ public class EventBus : IEventBus
             snapshot = [.. subscriptions];
         }
 
+        List<Exception>? errors = null;
+
         foreach (var subscription in snapshot)
         {
-            if (subscription.Listener.TryGetTarget(out _))
+            if (!subscription.Active || !subscription.Listener.TryGetTarget(out _))
+            {
+                continue;
+            }
+
+            try
             {
                 subscription.Callback(sender, message);
             }
+            catch (Exception ex)
+            {
+                // One failing listener must not stop delivery to the others.
+                errors ??= [];
+                errors.Add(ex);
+            }
+        }
+
+        if (errors is not null)
+        {
+            throw new AggregateException("One or more EventBus listeners threw during dispatch.", errors);
         }
     }
 }
