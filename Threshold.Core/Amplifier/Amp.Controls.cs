@@ -193,5 +193,7 @@ public sealed partial class Amp
 
         ActiveSlotIndex = null;
         IsTunerEnabled = null;
+
+        FailPendingRequests(new IOException("The amp disconnected before replying."));
     }
 }
