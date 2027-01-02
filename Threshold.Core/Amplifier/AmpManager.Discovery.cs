@@ -1,4 +1,6 @@
-﻿using System.Globalization;
+﻿using System.Diagnostics;
+using System.Globalization;
+using System.Text.Json;
 using InTheHand.Bluetooth;
 using Threshold.Core.Models.Amplifier;
 using Threshold.Core.Models.Bluetooth;
@@ -22,7 +24,18 @@ public sealed partial class AmpManager
                 continue;
             }
 
-            var config = await _configurationProvider.GetRawConfigAsync(supported.AmpType, cancellationToken);
+            JsonElement? config;
+
+            try
+            {
+                config = await _configurationProvider.GetRawConfigAsync(supported.AmpType, cancellationToken);
+            }
+            catch (Exception exception) when (exception is not OperationCanceledException)
+            {
+                // One bad local config should not hide the other amp types.
+                Debug.WriteLine($"Skipping amp type {supported.AmpType} because its configuration could not be loaded: {exception.Message}");
+                continue;
+            }
 
             if (config is null)
             {
@@ -49,22 +62,32 @@ public sealed partial class AmpManager
             var options = new RequestDeviceOptions();
             options.Filters.Add(filter);
 
-            var devices = await BluetoothAPI.ScanForDevicesAsync(options, cancellationToken);
+            var devices = (await BluetoothAPI.ScanForDevicesAsync(options, cancellationToken)).ToArray();
 
-            foreach (var device in devices)
+            try
             {
-                using var scannedDevice = device;
-                var name = device.Name ?? string.Empty;
-                var match = candidates.FirstOrDefault(candidate => MatchesAdvertisedName(candidate, name));
-
-                if (match is null)
+                foreach (var device in devices)
                 {
-                    continue;
+                    var name = device.Name ?? string.Empty;
+                    var match = candidates.FirstOrDefault(candidate => MatchesAdvertisedName(candidate, name));
+
+                    if (match is null)
+                    {
+                        continue;
+                    }
+
+                    var peripheral = new DiscoveredBluetoothDevice(device.Id, name, EBluetoothConnectionType.BLE);
+
+                    discovered.TryAdd(peripheral.Identifier, new DiscoveredAmp(match.AmpType, peripheral));
                 }
-
-                var peripheral = new DiscoveredBluetoothDevice(device.Id, name, EBluetoothConnectionType.BLE);
-
-                discovered.TryAdd(peripheral.Identifier, new DiscoveredAmp(match.AmpType, peripheral));
+            }
+            finally
+            {
+                // Dispose every scanned device, including the ones after a failure.
+                foreach (var device in devices)
+                {
+                    device.Dispose();
+                }
             }
         }
 
@@ -119,6 +142,10 @@ public sealed partial class AmpManager
                 {
                     // Some amps never answer the separate Bluetooth version request.
                 }
+                catch (FormatException)
+                {
+                    // The version is optional, so a malformed version reply must not fail the connect.
+                }
             }
 
             return new ConnectedAmp(amp, info, model);
@@ -126,7 +153,16 @@ public sealed partial class AmpManager
         catch
         {
             amp.Dispose();
-            await DisconnectAsync();
+
+            try
+            {
+                await DisconnectAsync();
+            }
+            catch (Exception cleanupException)
+            {
+                // Keep the original connect failure as the exception the caller sees.
+                Debug.WriteLine($"Disconnect after a failed amp connect also failed: {cleanupException.Message}");
+            }
 
             throw;
         }
@@ -180,7 +216,9 @@ public sealed partial class AmpManager
     private static bool MatchesAdvertisedName(SupportedAmp amp, string name)
     {
         return amp.AmpType == "CODE_LTE" ||
+#if DEBUG
             name == "BTTestRig" ||
+#endif
             amp.AmpManufacturerIds.Any(id => id.Length > 0 && name.Contains(id, StringComparison.Ordinal));
     }
 
