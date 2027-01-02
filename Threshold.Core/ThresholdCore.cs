@@ -26,6 +26,8 @@ public sealed class ThresholdCore : IAsyncDisposable
         _repository = new SQLiteAmpRepository(databasePath);
         _ampManager = new AmpManager(new BTManager(), configuration);
 
+        _ampManager.StateChanged += OnAmpStateChanged;
+
         Presets = new PresetsManager(_repository, new PresetControlDataCodec(configuration));
     }
 
@@ -34,6 +36,9 @@ public sealed class ThresholdCore : IAsyncDisposable
     public EAmpConnectionState ConnectionState => _ampManager.CurrentState;
 
     public ConnectedAmp? CurrentAmp => ConnectionState == EAmpConnectionState.Connected ? _connection : null;
+
+    // Raised on the thread that changed the state (for example a Bluetooth callback), so hosts must marshal to their UI thread.
+    public event Action<EAmpConnectionState>? ConnectionStateChanged;
 
     public Task InitializeAsync(CancellationToken cancellationToken = default)
     {
@@ -95,6 +100,11 @@ public sealed class ThresholdCore : IAsyncDisposable
         {
             _connectionGate.Release();
         }
+    }
+
+    private void OnAmpStateChanged(EAmpConnectionState state)
+    {
+        ConnectionStateChanged?.Invoke(state);
     }
 
     private async Task CloseConnectionAsync()

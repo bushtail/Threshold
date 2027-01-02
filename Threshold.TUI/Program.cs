@@ -9,11 +9,33 @@ namespace Threshold.TUI;
 
 internal static class Program
 {
-    private static async Task Main(string[] args)
+    private static async Task<int> Main(string[] args)
+    {
+        try
+        {
+            await RunAsync(args);
+
+            return 0;
+        }
+        catch (Exception exception)
+        {
+            Console.Error.WriteLine($"Threshold failed: {exception.Message}");
+
+            return 1;
+        }
+    }
+
+    private static async Task RunAsync(string[] args)
     {
         var assetsDirectory = args.Length > 0 ? args[0] : Path.Combine(AppContext.BaseDirectory, "Resources");
         var dataDirectory = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
         var databasePath = Path.Combine(dataDirectory, "Threshold", "Threshold.db");
+        var modelsPath = Path.Combine(assetsDirectory, "amp_models.json");
+
+        if (!File.Exists(modelsPath))
+        {
+            throw new FileNotFoundException($"Amp configuration not found at {modelsPath}. Pass the assets directory as the first argument.", modelsPath);
+        }
 
         await using var gateway = new ThresholdCore(assetsDirectory, databasePath);
         await gateway.InitializeAsync();
@@ -72,9 +94,20 @@ internal static class Program
                 Run($"Connecting to {target.Device.Name}…", async token =>
                 {
                     var connection = await gateway.ConnectAsync(target, cancellationToken: token);
-                    var presets = await gateway.Presets.GetLibraryAsync(connection.Amp.AmpType, token);
+                    IReadOnlyList<StoredPreset> presets = Array.Empty<StoredPreset>();
+                    string? libraryError = null;
 
-                    return (Connection: connection, Presets: presets);
+                    // The amp is already connected, so a library failure must not discard the connection or its slots.
+                    try
+                    {
+                        presets = await gateway.Presets.GetLibraryAsync(connection.Amp.AmpType, token);
+                    }
+                    catch (Exception exception) when (exception is not OperationCanceledException)
+                    {
+                        libraryError = exception.Message;
+                    }
+
+                    return (Connection: connection, Presets: presets, LibraryError: libraryError);
                 }, result =>
                 {
                     var connection = result.Connection;
@@ -83,13 +116,27 @@ internal static class Program
                     slotsView.SetSource([.. slotLabels]);
                     SetLibrary(result.Presets);
 
-                    status.Text = $"Connected to {target.Device.Name}.";
+                    status.Text = result.LibraryError is null
+                        ? $"Connected to {target.Device.Name}."
+                        : $"Connected to {target.Device.Name}, but the local library could not be read: {result.LibraryError}";
                 });
             };
 
             slotsView.Accepted += (_, _) =>
             {
-                if (busy || slotsView.Value is not int selectedIndex || gateway.CurrentAmp is not { } connection || selectedIndex < 0 || selectedIndex >= connection.Amp.AvailablePresets)
+                if (busy)
+                {
+                    return;
+                }
+
+                if (gateway.CurrentAmp is not { } connection)
+                {
+                    status.Text = "Not connected.";
+
+                    return;
+                }
+
+                if (slotsView.Value is not int selectedIndex || selectedIndex < 0 || selectedIndex >= connection.Amp.AvailablePresets)
                 {
                     return;
                 }
@@ -106,6 +153,8 @@ internal static class Program
             {
                 if (gateway.CurrentAmp is not { } connection)
                 {
+                    status.Text = "Not connected.";
+
                     return;
                 }
 
@@ -126,7 +175,19 @@ internal static class Program
 
             libraryView.Accepted += (_, _) =>
             {
-                if (busy || libraryView.Value is not int selectedIndex || gateway.CurrentAmp is not { } connection || selectedIndex < 0 || selectedIndex >= library.Count)
+                if (busy)
+                {
+                    return;
+                }
+
+                if (gateway.CurrentAmp is not { } connection)
+                {
+                    status.Text = "Not connected.";
+
+                    return;
+                }
+
+                if (libraryView.Value is not int selectedIndex || selectedIndex < 0 || selectedIndex >= library.Count)
                 {
                     return;
                 }
@@ -158,8 +219,34 @@ internal static class Program
 
             quit.Accepted += (_, _) => app.RequestStop();
 
+            gateway.ConnectionStateChanged += OnConnectionStateChanged;
+
             RefreshConnection();
             app.Run(window);
+
+            void OnConnectionStateChanged(EAmpConnectionState state)
+            {
+                if (shutdown.IsCancellationRequested)
+                {
+                    return;
+                }
+
+                app.Invoke(() =>
+                {
+                    if (shutdown.IsCancellationRequested)
+                    {
+                        return;
+                    }
+
+                    // Operations set busy, so a disconnect seen while idle was not requested by the user.
+                    if (state == EAmpConnectionState.Disconnected && !busy)
+                    {
+                        status.Text = "Amp disconnected.";
+                    }
+
+                    RefreshConnection();
+                });
+            }
 
             void Run<T>(string message, Func<CancellationToken, Task<T>> operation, Action<T> apply)
             {
