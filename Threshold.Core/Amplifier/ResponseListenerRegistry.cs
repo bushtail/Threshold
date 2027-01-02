@@ -95,11 +95,15 @@ public sealed class ResponseListenerRegistry
         }
     }
 
-    public void ClearAll()
+    public IReadOnlyList<ResponseListener> TakeAll()
     {
         lock (_gate)
         {
+            var listeners = _listeners.Values.SelectMany(entries => entries).ToArray();
+
             _listeners.Clear();
+
+            return listeners;
         }
     }
 

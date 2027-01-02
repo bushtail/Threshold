@@ -21,14 +21,14 @@ public sealed partial class Amp
     {
         var reply = await RequestPresetNameAsync(presetIndex, cancellationToken);
 
-        return PresetNameCodec.DecodeOne(reply);
+        return PresetNameCodec.DecodeOne(reply, presetIndex);
     }
 
     public async Task<IReadOnlyList<string>> ReadThreePresetNamesAsync(int startPresetIndex, CancellationToken cancellationToken = default)
     {
         var reply = await RequestThreePresetNamesAsync(startPresetIndex, cancellationToken);
 
-        return PresetNameCodec.DecodeThree(reply);
+        return PresetNameCodec.DecodeThree(reply, startPresetIndex);
     }
 
     public async Task<AmpPreset> SelectPresetAsync(int presetIndex, CancellationToken cancellationToken = default)

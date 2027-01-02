@@ -1,4 +1,5 @@
-﻿using Threshold.Core.Models.Bluetooth;
+﻿using System.Diagnostics;
+using Threshold.Core.Models.Bluetooth;
 namespace Threshold.Core.Amplifier;
 
 public sealed partial class Amp : IDisposable
@@ -37,7 +38,7 @@ public sealed partial class Amp : IDisposable
         var command = $"F00021157F7F7F7201{index}F7";
         var responseKey = $"7203{index}";
 
-        return SendAndWaitAsync("F00021157F7F7F7201", command, responseKey, false, cancellationToken);
+        return SendAndWaitAsync(command, command, responseKey, false, cancellationToken);
     }
 
     public Task<byte[]> RequestPresetNameAsync(int presetIndex, CancellationToken cancellationToken = default)
@@ -45,8 +46,9 @@ public sealed partial class Amp : IDisposable
         ValidatePresetIndex(presetIndex);
 
         var command = $"F00021157F7F7F7207{presetIndex:X2}F7";
+        var responseKey = $"7207{presetIndex:X2}";
 
-        return SendAndWaitAsync(command, command, "7207", false, cancellationToken);
+        return SendAndWaitAsync(command, command, responseKey, false, cancellationToken);
     }
 
     public Task<byte[]> RequestThreePresetNamesAsync(int startPresetIndex, CancellationToken cancellationToken = default)
@@ -54,8 +56,9 @@ public sealed partial class Amp : IDisposable
         ValidatePresetIndex(startPresetIndex);
 
         var command = $"F00021157F7F7F7208{startPresetIndex:X2}F7";
+        var responseKey = $"7208{startPresetIndex:X2}";
 
-        return SendAndWaitAsync(command, command, "7208", false, cancellationToken);
+        return SendAndWaitAsync(command, command, responseKey, false, cancellationToken);
     }
 
     public Task<byte[]> SetActivePresetAsync(int presetIndex, CancellationToken cancellationToken = default)
@@ -93,12 +96,18 @@ public sealed partial class Amp : IDisposable
         ObjectDisposedException.ThrowIf(_disposed, this);
 
         var completion = new TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var listener = new ResponseListener(completion, response => completion.TrySetResult((byte[])response!));
+        var listener = new ResponseListener(
+            completion,
+            response => completion.TrySetResult((byte[])response!),
+            exception => completion.TrySetException(exception));
 
         _listeners.AddListener(responseKey, listener);
 
         try
         {
+            // Dispose sets _disposed before faulting pending listeners, so a listener added after that must fail here.
+            ObjectDisposedException.ThrowIf(_disposed, this);
+
             _manager.SendMessage(commandID, command, priority);
 
             return await completion.Task.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken);
@@ -145,14 +154,30 @@ public sealed partial class Amp : IDisposable
                     case "7207":
                     case "7208":
                     {
-                        CompleteListeners(responseKey, message);
+                        CompleteListeners($"{responseKey}{message[9]:X2}", message);
                         break;
                     }
                 }
             }
 
-            ApplyControls(message);
-            RawMessageReceived?.Invoke(message.ToArray());
+            // A throwing subscriber must not skip the rest of the batch or escape to the transport's timer thread.
+            try
+            {
+                ApplyControls(message);
+            }
+            catch (Exception exception)
+            {
+                Trace.TraceError($"An amp control subscriber failed: {exception}");
+            }
+
+            try
+            {
+                RawMessageReceived?.Invoke(message.ToArray());
+            }
+            catch (Exception exception)
+            {
+                Trace.TraceError($"An amp raw-message subscriber failed: {exception}");
+            }
         }
     }
 
@@ -163,6 +188,14 @@ public sealed partial class Amp : IDisposable
         foreach (var listener in listeners)
         {
             listener.OnResult(data.ToArray());
+        }
+    }
+
+    private void FailPendingRequests(Exception exception)
+    {
+        foreach (var listener in _listeners.TakeAll())
+        {
+            listener.OnFault(exception);
         }
     }
 
@@ -186,6 +219,6 @@ public sealed partial class Amp : IDisposable
         _manager.DataReceived -= OnDataReceived;
         _manager.StateChanged -= ResetControlsOnDisconnect;
 
-        _listeners.ClearAll();
+        FailPendingRequests(new ObjectDisposedException(nameof(Amp), "The amp was disposed before it replied."));
     }
 }
