@@ -113,25 +113,42 @@ public sealed class BLEGATTClient : IBLEGATTClient
 
         _device = null;
 
-        if (_notificationCharacteristic is not null)
+        var characteristic = _notificationCharacteristic;
+
+        _notificationCharacteristic = null;
+
+        try
         {
-            _notificationCharacteristic.CharacteristicValueChanged -= OnCharacteristicValueChanged;
+            if (characteristic is not null)
+            {
+                characteristic.CharacteristicValueChanged -= OnCharacteristicValueChanged;
+
+                // Stopping notifications on a dead link can fail; the device must still be released.
+                if (device.Gatt.IsConnected)
+                {
+                    await characteristic.StopNotificationsAsync().WaitAsync(cancellationToken);
+                }
+            }
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            // A failed stop on a dropped link must not prevent releasing the device below.
+        }
+        finally
+        {
+            device.GattServerDisconnected -= OnGATTServerDisconnected;
 
             try
             {
-                await _notificationCharacteristic.StopNotificationsAsync().WaitAsync(cancellationToken);
+                device.Gatt.Disconnect();
             }
             finally
             {
-                _notificationCharacteristic = null;
+                device.Dispose();
+
+                NotifyDisconnected();
             }
         }
-
-        device.GattServerDisconnected -= OnGATTServerDisconnected;
-        device.Gatt.Disconnect();
-        device.Dispose();
-
-        NotifyDisconnected();
     }
 
     private BluetoothDevice GetConnectedDevice()
@@ -171,6 +188,15 @@ public sealed class BLEGATTClient : IBLEGATTClient
 
     private void OnGATTServerDisconnected(object? sender, EventArgs args)
     {
+        var characteristic = _notificationCharacteristic;
+
+        _notificationCharacteristic = null;
+
+        if (characteristic is not null)
+        {
+            characteristic.CharacteristicValueChanged -= OnCharacteristicValueChanged;
+        }
+
         NotifyDisconnected();
     }
 

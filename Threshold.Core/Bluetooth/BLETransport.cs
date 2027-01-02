@@ -9,6 +9,8 @@ public sealed class BLETransport : IAsyncDisposable
     private readonly BLESysExAssembler _assembler = new(SysExTimeout);
     private readonly SemaphoreSlim _writeGate = new(1, 1);
     private readonly Timer _flushTimer;
+    private readonly object _gate = new();
+    private readonly Queue<BLEDataMessage> _pendingMessages = new();
 
     private readonly Guid _serviceUUID;
     private readonly Guid _notifyUUID;
@@ -16,6 +18,7 @@ public sealed class BLETransport : IAsyncDisposable
     private readonly Guid _writeWithoutResponseUUID;
 
     private bool _disposed;
+    private bool _dispatching;
 
     public bool IsConnected => _GATTClient.IsConnected;
 
@@ -84,66 +87,132 @@ public sealed class BLETransport : IAsyncDisposable
 
     public Task DisconnectAsync(CancellationToken cancellationToken = default)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
 
-        _flushTimer.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+            _flushTimer.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+        }
 
         return _GATTClient.DisconnectAsync(cancellationToken);
     }
 
     private void OnNotificationReceived(Guid characteristicUUID, byte[] data)
     {
-        if (_disposed || characteristicUUID != _notifyUUID)
+        lock (_gate)
         {
-            return;
+            if (_disposed || characteristicUUID != _notifyUUID)
+            {
+                return;
+            }
+
+            foreach (var message in _assembler.Append(data, characteristicUUID, DateTimeOffset.UtcNow))
+            {
+                _pendingMessages.Enqueue(message);
+            }
+
+            _flushTimer.Change(SysExTimeout, Timeout.InfiniteTimeSpan);
         }
 
-        var messages = _assembler.Append(data, characteristicUUID, DateTimeOffset.UtcNow);
-
-        foreach (var message in messages)
-        {
-            DataReceived?.Invoke(message);
-        }
-
-        _flushTimer.Change(SysExTimeout, Timeout.InfiniteTimeSpan);
+        DispatchPendingMessages();
     }
 
     private void FlushExpired(object? state)
     {
-        if (_disposed)
+        lock (_gate)
         {
-            return;
+            if (_disposed)
+            {
+                return;
+            }
+
+            var message = _assembler.FlushExpired(DateTimeOffset.UtcNow);
+
+            if (message is not null)
+            {
+                _pendingMessages.Enqueue(message.Value);
+            }
         }
 
-        var message = _assembler.FlushExpired(DateTimeOffset.UtcNow);
+        DispatchPendingMessages();
+    }
 
-        if (message is not null)
+    // Messages are delivered by one drainer at a time, in queue order, and no lock is held while subscribers run,
+    // so a subscriber may re-enter this transport (for example by disposing it) without deadlocking.
+    private void DispatchPendingMessages()
+    {
+        lock (_gate)
         {
-            DataReceived?.Invoke(message.Value);
+            if (_dispatching)
+            {
+                return;
+            }
+
+            _dispatching = true;
+        }
+
+        while (true)
+        {
+            BLEDataMessage message;
+
+            lock (_gate)
+            {
+                if (_disposed || _pendingMessages.Count == 0)
+                {
+                    _pendingMessages.Clear();
+                    _dispatching = false;
+
+                    return;
+                }
+
+                message = _pendingMessages.Dequeue();
+            }
+
+            try
+            {
+                DataReceived?.Invoke(message);
+            }
+            catch (Exception)
+            {
+                // A subscriber fault must not escape the GATT or timer callback or stop later messages.
+            }
         }
     }
 
     private void OnDisconnected()
     {
-        _flushTimer.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+        lock (_gate)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _flushTimer.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+        }
 
         Disconnected?.Invoke();
     }
 
     public async ValueTask DisposeAsync()
     {
-        if (_disposed)
+        lock (_gate)
         {
-            return;
-        }
+            if (_disposed)
+            {
+                return;
+            }
 
-        _disposed = true;
+            _disposed = true;
+
+            _pendingMessages.Clear();
+            _flushTimer.Dispose();
+            _assembler.Dispose();
+        }
 
         _GATTClient.NotificationReceived -= OnNotificationReceived;
         _GATTClient.Disconnected -= OnDisconnected;
 
-        _flushTimer.Dispose();
-        _assembler.Dispose();
         _writeGate.Dispose();
 
         await _GATTClient.DisposeAsync();
