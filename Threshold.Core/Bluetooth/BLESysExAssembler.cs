@@ -97,6 +97,9 @@ public sealed class BLESysExAssembler : IDisposable
 
     public void Dispose()
     {
-        _pending.Dispose();
+        lock (_gate)
+        {
+            _pending.Dispose();
+        }
     }
 }

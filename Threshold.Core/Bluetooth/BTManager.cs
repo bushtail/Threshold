@@ -8,6 +8,8 @@ public sealed class BTManager : IAsyncDisposable
     private readonly BTScanner _scanner = new();
     private readonly BTCommandQueue _commands = new();
     private readonly SemaphoreSlim _commandSignal = new(0);
+    private readonly SemaphoreSlim _connectionGate = new(1, 1);
+    private readonly object _linkGate = new();
     private readonly CancellationTokenSource _shutdown = new();
     private readonly Task _commandWorker;
 
@@ -46,28 +48,41 @@ public sealed class BTManager : IAsyncDisposable
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
 
-        await DisconnectAsync();
-
-        var transport = new BLETransport(new BLEGATTClient(), serviceUUID, notifyUUID, writeWithResponseUUID, writeWithoutResponseUUID);
-
-        transport.DataReceived += OnBLEDataReceived;
-        transport.Disconnected += OnDisconnected;
+        await _connectionGate.WaitAsync(cancellationToken);
 
         try
         {
-            await transport.ConnectAsync(deviceIdentifier, requestedMTU, cancellationToken);
+            await DisconnectCoreAsync();
 
-            _BLETransport = transport;
-            _disconnectNotified = 0;
+            var transport = new BLETransport(new BLEGATTClient(), serviceUUID, notifyUUID, writeWithResponseUUID, writeWithoutResponseUUID);
+
+            transport.DataReceived += OnBLEDataReceived;
+            transport.Disconnected += OnDisconnected;
+
+            try
+            {
+                await transport.ConnectAsync(deviceIdentifier, requestedMTU, cancellationToken);
+
+                lock (_linkGate)
+                {
+                    _BLETransport = transport;
+                }
+
+                _disconnectNotified = 0;
+            }
+            catch
+            {
+                transport.DataReceived -= OnBLEDataReceived;
+                transport.Disconnected -= OnDisconnected;
+
+                await transport.DisposeAsync();
+
+                throw;
+            }
         }
-        catch
+        finally
         {
-            transport.DataReceived -= OnBLEDataReceived;
-            transport.Disconnected -= OnDisconnected;
-
-            await transport.DisposeAsync();
-
-            throw;
+            _connectionGate.Release();
         }
     }
 
@@ -75,25 +90,45 @@ public sealed class BTManager : IAsyncDisposable
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
 
-        await DisconnectAsync();
-
-        var classic = new BTClassic();
+        await _connectionGate.WaitAsync(cancellationToken);
 
         try
         {
-            var stream = await classic.ConnectAsync(deviceIdentifier, SerialPortServiceUUID, cancellationToken);
+            await DisconnectCoreAsync();
 
-            _classic = classic;
-            _classicStream = stream;
-            _classicReadCancellation = new CancellationTokenSource();
-            _disconnectNotified = 0;
-            _classicReadTask = ReadClassicAsync(stream, _classicReadCancellation.Token);
+            var classic = new BTClassic();
+
+            try
+            {
+                var stream = await classic.ConnectAsync(deviceIdentifier, SerialPortServiceUUID, cancellationToken);
+                var readCancellation = new CancellationTokenSource();
+
+                lock (_linkGate)
+                {
+                    _classic = classic;
+                    _classicStream = stream;
+                    _classicReadCancellation = readCancellation;
+                }
+
+                _disconnectNotified = 0;
+
+                var readTask = ReadClassicAsync(stream, readCancellation.Token);
+
+                lock (_linkGate)
+                {
+                    _classicReadTask = readTask;
+                }
+            }
+            catch
+            {
+                await classic.DisposeAsync();
+
+                throw;
+            }
         }
-        catch
+        finally
         {
-            await classic.DisposeAsync();
-
-            throw;
+            _connectionGate.Release();
         }
     }
 
@@ -122,42 +157,77 @@ public sealed class BTManager : IAsyncDisposable
 
     public async Task DisconnectAsync()
     {
+        await _connectionGate.WaitAsync();
+
+        try
+        {
+            await DisconnectCoreAsync();
+        }
+        finally
+        {
+            _connectionGate.Release();
+        }
+    }
+
+    // Callers must hold _connectionGate. Not reentrant, so ConnectBLEAsync and ConnectClassicAsync call this directly.
+    private async Task DisconnectCoreAsync()
+    {
         _commands.Clear();
 
-        _classicReadCancellation?.Cancel();
+        BLETransport? transport;
+        BTClassic? classic;
+        CancellationTokenSource? readCancellation;
+        Task? readTask;
 
-        var BLETransport = _BLETransport;
-        var classic = _classic;
-        var readTask = _classicReadTask;
-
-        _BLETransport = null;
-        _classic = null;
-        _classicStream = null;
-        _classicReadTask = null;
-
-        if (BLETransport is not null)
+        lock (_linkGate)
         {
-            BLETransport.DataReceived -= OnBLEDataReceived;
-            BLETransport.Disconnected -= OnDisconnected;
+            transport = _BLETransport;
+            classic = _classic;
+            readCancellation = _classicReadCancellation;
+            readTask = _classicReadTask;
 
-            await BLETransport.DisposeAsync();
+            _BLETransport = null;
+            _classic = null;
+            _classicStream = null;
+            _classicReadCancellation = null;
+            _classicReadTask = null;
         }
 
-        if (classic is not null)
+        readCancellation?.Cancel();
+
+        try
         {
-            await classic.DisposeAsync();
-        }
+            if (transport is not null)
+            {
+                transport.DataReceived -= OnBLEDataReceived;
+                transport.Disconnected -= OnDisconnected;
 
-        if (readTask is not null)
+                await transport.DisposeAsync();
+            }
+
+            if (classic is not null)
+            {
+                await classic.DisposeAsync();
+            }
+
+            if (readTask is not null)
+            {
+                try
+                {
+                    await readTask;
+                }
+                catch (Exception)
+                {
+                    // The read loop already reported its fault through Disconnected; teardown must still finish.
+                }
+            }
+        }
+        finally
         {
-            await readTask;
+            readCancellation?.Dispose();
+
+            NotifyDisconnected();
         }
-
-        _classicReadCancellation?.Dispose();
-
-        _classicReadCancellation = null;
-
-        NotifyDisconnected();
     }
 
     private async Task ProcessCommandsAsync(CancellationToken cancellationToken)
@@ -177,17 +247,26 @@ public sealed class BTManager : IAsyncDisposable
 
                     try
                     {
-                        if (_BLETransport is not null)
+                        BLETransport? transport;
+                        Stream? stream;
+
+                        lock (_linkGate)
                         {
-                            await _BLETransport.WriteAsync(command.Data, command.WithResponse, cancellationToken);
+                            transport = _BLETransport;
+                            stream = _classicStream;
+                        }
+
+                        if (transport is not null)
+                        {
+                            await transport.WriteAsync(command.Data, command.WithResponse, cancellationToken);
 
                             continue;
                         }
 
-                        if (_classicStream is not null)
+                        if (stream is not null)
                         {
-                            await _classicStream.WriteAsync(command.Data, cancellationToken);
-                            await _classicStream.FlushAsync(cancellationToken);
+                            await stream.WriteAsync(command.Data, cancellationToken);
+                            await stream.FlushAsync(cancellationToken);
 
                             continue;
                         }
@@ -196,7 +275,14 @@ public sealed class BTManager : IAsyncDisposable
                     }
                     catch (Exception exception) when (exception is not OperationCanceledException)
                     {
-                        WriteFailed?.Invoke(command, exception);
+                        try
+                        {
+                            WriteFailed?.Invoke(command, exception);
+                        }
+                        catch (Exception)
+                        {
+                            // A WriteFailed subscriber fault must not stop the remaining queued commands.
+                        }
                     }
                 }
             }
@@ -223,7 +309,14 @@ public sealed class BTManager : IAsyncDisposable
 
                 var data = buffer.AsSpan(0, count).ToArray();
 
-                DataReceived?.Invoke(new BTReceivedData(data, null, EBluetoothConnectionType.Classic));
+                try
+                {
+                    DataReceived?.Invoke(new BTReceivedData(data, null, EBluetoothConnectionType.Classic));
+                }
+                catch (Exception)
+                {
+                    // A subscriber fault must not end the read loop while the socket is still healthy.
+                }
             }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -237,7 +330,41 @@ public sealed class BTManager : IAsyncDisposable
         }
         finally
         {
-            NotifyDisconnected();
+            try
+            {
+                // Release the socket when the link was lost. If DisconnectCoreAsync already took it, it owns the teardown.
+                var classic = TakeClassicLinkIfCurrent(stream);
+
+                if (classic is not null)
+                {
+                    await classic.DisposeAsync();
+                }
+            }
+            finally
+            {
+                NotifyDisconnected();
+            }
+        }
+    }
+
+    private BTClassic? TakeClassicLinkIfCurrent(Stream stream)
+    {
+        lock (_linkGate)
+        {
+            if (!ReferenceEquals(_classicStream, stream))
+            {
+                return null;
+            }
+
+            var classic = _classic;
+
+            _classic = null;
+            _classicStream = null;
+            _classicReadCancellation?.Dispose();
+            _classicReadCancellation = null;
+            _classicReadTask = null;
+
+            return classic;
         }
     }
 
@@ -250,7 +377,36 @@ public sealed class BTManager : IAsyncDisposable
     {
         _commands.Clear();
 
+        BLETransport? transport;
+
+        lock (_linkGate)
+        {
+            transport = _BLETransport;
+            _BLETransport = null;
+        }
+
+        if (transport is not null)
+        {
+            transport.DataReceived -= OnBLEDataReceived;
+            transport.Disconnected -= OnDisconnected;
+
+            // This handler is synchronous and runs on a native callback thread, so the async dispose is started without waiting.
+            _ = DisposeTransportAsync(transport);
+        }
+
         NotifyDisconnected();
+    }
+
+    private static async Task DisposeTransportAsync(BLETransport transport)
+    {
+        try
+        {
+            await transport.DisposeAsync();
+        }
+        catch (Exception)
+        {
+            // The link is already lost, so there is nothing further to release here.
+        }
     }
 
     private void NotifyDisconnected()
@@ -270,14 +426,19 @@ public sealed class BTManager : IAsyncDisposable
 
         _disposed = true;
 
-        await DisconnectAsync();
+        try
+        {
+            await DisconnectAsync();
+        }
+        finally
+        {
+            _shutdown.Cancel();
+            _commandSignal.Release();
 
-        _shutdown.Cancel();
-        _commandSignal.Release();
+            await _commandWorker;
 
-        await _commandWorker;
-
-        _shutdown.Dispose();
-        _commandSignal.Dispose();
+            _shutdown.Dispose();
+            _commandSignal.Dispose();
+        }
     }
 }
