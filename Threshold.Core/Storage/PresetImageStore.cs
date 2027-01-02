@@ -1,4 +1,6 @@
-﻿namespace Threshold.Core.Storage;
+﻿using System.Security.Cryptography;
+using System.Text;
+namespace Threshold.Core.Storage;
 
 public sealed class PresetImageStore(string storageDirectory)
 {
@@ -86,8 +88,12 @@ public sealed class PresetImageStore(string storageDirectory)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(imageUrl);
 
+        // The full URL is hashed so two different URLs with the same basename never share a file.
+        // The basename's extension is kept only for readability and only when it is plain ASCII.
         var path = Uri.TryCreate(imageUrl, UriKind.Absolute, out var uri) ? uri.AbsolutePath : imageUrl.Split('?', '#')[0];
-        var fileName = Uri.UnescapeDataString(Path.GetFileName(path));
+        var extension = Path.GetExtension(Path.GetFileName(path));
+        var safeExtension = extension.Length is > 1 and <= 10 && extension.Skip(1).All(char.IsAsciiLetterOrDigit) ? extension : "";
+        var fileName = $"{Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(imageUrl)))}{safeExtension}";
 
         ValidateFileName(fileName);
 

@@ -4,6 +4,9 @@ namespace Threshold.Core.Presets;
 
 public sealed class PresetsManager
 {
+    // Key in Exception.Data that carries the reorder ID when ReorderAsync fails after saving its recovery row.
+    public const string ReorderIdDataKey = "ReorderID";
+
     private readonly IAmpRepository _repository;
     private readonly PresetControlDataCodec _codec;
     private readonly SemaphoreSlim _ampOperation = new(1, 1);
@@ -136,16 +139,26 @@ public sealed class PresetsManager
             var reorderBackup = new StoredReorderBackup(0, backup.BackupID, backup.AmpType, backup.DeviceSerial);
             var reorderID = await _repository.SaveReorderBackupAsync(reorderBackup, cancellationToken);
 
-            for (var destination = 0; destination < order.Length; destination++)
+            try
             {
-                var source = order[destination];
-
-                if (source == destination)
+                for (var destination = 0; destination < order.Length; destination++)
                 {
-                    continue;
-                }
+                    var source = order[destination];
 
-                await WriteSlotAsync(connection, backup.Presets[source], destination, cancellationToken);
+                    if (source == destination)
+                    {
+                        continue;
+                    }
+
+                    await WriteSlotAsync(connection, backup.Presets[source], destination, cancellationToken);
+                }
+            }
+            catch (Exception exception)
+            {
+                // The amp may be partly reordered. The saved reorder row is kept, and its ID is attached so the caller can call UndoReorderAsync.
+                exception.Data[ReorderIdDataKey] = reorderID;
+
+                throw;
             }
 
             return reorderBackup with { ReorderID = reorderID };
